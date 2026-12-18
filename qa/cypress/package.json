@@ -1,0 +1,10 @@
+{
+  "name": "trading-simulator-cypress",
+  "private": true,
+  "scripts": {
+    "test": "cypress run --spec e2e/valid-login.cy.js"
+  },
+  "devDependencies": {
+    "cypress": "14.5.4"
+  }
+}

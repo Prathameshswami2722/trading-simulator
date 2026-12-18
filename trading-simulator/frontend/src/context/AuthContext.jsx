@@ -1,126 +1,108 @@
-import { createContext, useState, useContext, useEffect } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import axios from 'axios';
+import { AuthContext } from './auth-session';
+import { backend, publicApi } from '../api';
 
-const AuthContext = createContext(null);
-
-const API_URL = 'http://localhost:5000/api';
-
-/**
- * AuthProvider Component
- * Manages authentication state and provides auth functions
- */
-export function AuthProvider({ children }) {
-  const [user, setUser] = useState(null);
-  const [token, setToken] = useState(localStorage.getItem('token'));
-  const [loading, setLoading] = useState(true);
-
-  // Configure axios defaults
-  useEffect(() => {
-    if (token) {
-      axios.defaults.headers.common['Authorization'] = `Bearer ${token}`;
-      // Try to get user info (optional, can be improved)
-      const savedUser = localStorage.getItem('user');
-      if (savedUser) {
-        setUser(JSON.parse(savedUser));
-      }
-    }
-    setLoading(false);
-  }, [token]);
-
-  /**
-   * Login function
-   */
-  const login = async (email, password) => {
-    try {
-      const response = await axios.post(`${API_URL}/auth/login`, {
-        email,
-        password
-      });
-
-      const { token, user } = response.data;
-      
-      // Save to localStorage
-      localStorage.setItem('token', token);
-      localStorage.setItem('user', JSON.stringify(user));
-      
-      // Update state
-      setToken(token);
-      setUser(user);
-      
-      // Set axios default header
-      axios.defaults.headers.common['Authorization'] = `Bearer ${token}`;
-      
-      return { success: true };
-    } catch (error) {
-      const message = error.response?.data?.message || 'Login failed';
-      return { success: false, message };
-    }
-  };
-
-  /**
-   * Register function
-   */
-  const register = async (email, password) => {
-    try {
-      const response = await axios.post(`${API_URL}/auth/register`, {
-        email,
-        password
-      });
-
-      const { token, user } = response.data;
-      
-      // Save to localStorage
-      localStorage.setItem('token', token);
-      localStorage.setItem('user', JSON.stringify(user));
-      
-      // Update state
-      setToken(token);
-      setUser(user);
-      
-      // Set axios default header
-      axios.defaults.headers.common['Authorization'] = `Bearer ${token}`;
-      
-      return { success: true };
-    } catch (error) {
-      const message = error.response?.data?.message || 'Registration failed';
-      return { success: false, message };
-    }
-  };
-
-  /**
-   * Logout function
-   */
-  const logout = () => {
-    localStorage.removeItem('token');
-    localStorage.removeItem('user');
-    setToken(null);
-    setUser(null);
-    delete axios.defaults.headers.common['Authorization'];
-  };
-
-  const value = {
-    user,
-    token,
-    login,
-    register,
-    logout,
-    loading
-  };
-
-  return (
-    <AuthContext.Provider value={value}>
-      {children}
-    </AuthContext.Provider>
-  );
+function expiration(token) {
+  try {
+    const payload = token.split('.')[1].replaceAll('-', '+').replaceAll('_', '/');
+    const { exp } = JSON.parse(atob(payload));
+    return Number.isSafeInteger(exp) ? exp * 1000 : 0;
+  } catch {
+    return 0;
+  }
 }
 
-/**
- * Custom hook to use auth context
- */
-export function useAuth() {
-  const context = useContext(AuthContext);
-  if (!context) {
-    throw new Error('useAuth must be used within AuthProvider');
+function readToken() {
+  return localStorage.getItem('token');
+}
+
+export function AuthProvider({ children }) {
+  const [token, setToken] = useState(readToken);
+  const [verified, setVerified] = useState(null);
+  const [failure, setFailure] = useState(null);
+  const [attempt, setAttempt] = useState(0);
+
+  const invalidate = useCallback(candidate => {
+    if (readToken() === candidate) {
+      localStorage.removeItem('token');
+      localStorage.removeItem('user');
+    }
+    setToken(current => current === candidate ? null : current);
+  }, []);
+
+  useEffect(() => {
+    function sync(event) {
+      if (!event.key || event.key === 'token') setToken(readToken());
+    }
+    window.addEventListener('storage', sync);
+    return () => window.removeEventListener('storage', sync);
+  }, []);
+
+  useEffect(() => {
+    if (!token) return;
+    const controller = new AbortController();
+    const expiry = expiration(token);
+    const checkExpiry = () => {
+      if (Date.now() >= expiry) invalidate(token);
+    };
+    if (expiry > Date.now()) {
+      publicApi.get('/auth/session', {
+        headers: { Authorization: 'Bearer ' + token }, signal: controller.signal,
+      }).then(({ data }) => {
+        if (!controller.signal.aborted) {
+          setVerified({ token, user: data.user });
+          setFailure(null);
+        }
+      }).catch(error => {
+        if (controller.signal.aborted) return;
+        if (error.response?.status === 401) invalidate(token);
+        else setFailure({ token, message: 'Unable to verify your session.' });
+      });
+    }
+    const timer = window.setTimeout(checkExpiry, Math.max(0, expiry - Date.now()));
+    window.addEventListener('focus', checkExpiry);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+      window.removeEventListener('focus', checkExpiry);
+    };
+  }, [token, attempt, invalidate]);
+
+  const api = useMemo(() => {
+    const client = axios.create({
+      baseURL: backend + '/api', timeout: 9000,
+      headers: { Authorization: 'Bearer ' + token },
+    });
+    client.interceptors.response.use(undefined, error => {
+      if (error.response?.status === 401) invalidate(token);
+      return Promise.reject(error);
+    });
+    return client;
+  }, [token, invalidate]);
+
+  async function authenticate(action, email, password) {
+    try {
+      const { data } = await publicApi.post('/auth/' + action, { email, password });
+      localStorage.setItem('token', data.token);
+      setVerified({ token: data.token, user: data.user });
+      setFailure(null);
+      setToken(data.token);
+      return { success: true };
+    } catch (error) {
+      return { success: false, message: error.response?.data?.message || 'Authentication service unavailable' };
+    }
   }
-  return context;
+
+  const user = token && token === verified?.token ? verified.user : null;
+  const sessionError = token && token === failure?.token ? failure.message : null;
+  return <AuthContext.Provider value={{
+    user, token: user ? token : null, api, sessionError,
+    loading: Boolean(token && !user && !sessionError),
+    retrySession: () => { setFailure(null); setAttempt(value => value + 1); },
+    logout: () => invalidate(token),
+    invalidate: () => invalidate(token),
+    login: (email, password) => authenticate('login', email, password),
+    register: (email, password) => authenticate('register', email, password),
+  }}>{children}</AuthContext.Provider>;
 }

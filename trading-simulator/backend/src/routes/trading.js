@@ -6,7 +6,7 @@ import {
   createOrder,
   cancelOrder,
   getTrades,
-  createFakeTrade
+  getReconciliation
 } from '../controllers/getwallet-order.js';
 
 const router = express.Router();
@@ -17,6 +17,7 @@ router.get('/orders', authMiddleware, getOrders);
 router.post('/orders', authMiddleware, createOrder);
 router.patch('/orders/:id/cancel', authMiddleware, cancelOrder);
 router.get('/trades', authMiddleware, getTrades);
-router.post('/trades/fake', authMiddleware, createFakeTrade);
+router.get('/ledger/reconciliation', authMiddleware, getReconciliation);
+
 
 export default router;

@@ -33,13 +33,14 @@ export const register = async (req, res) => {
   try {
     // Extract email and password from request body
     // Frontend sends: { email: "user@test.com", password: "secret123" }
-    const { email, password } = req.body;
+    const { email: input, password } = req.body ?? {};
+    const email = typeof input === 'string' ? input.trim().toLowerCase() : '';
 
     /**
      * INPUT VALIDATION
      * Check if required fields are present
      */
-    if (!email || !password) {
+    if (!/^[^\s@]+@[^\s@]+$/.test(email) || email.length > 254 || typeof password !== 'string' || !password || Buffer.byteLength(password) > 72) {
       return res.status(400).json({ message: 'Email and password are required' });
     }
 
@@ -119,7 +120,8 @@ export const register = async (req, res) => {
     });
   } catch (error) {
     // If anything goes wrong (database error, etc.), log and send error response
-    console.error('Register error:', error);
+    if (error.code === 11000) return res.status(400).json({ message: 'User already exists' });
+    console.error('Register error:', error.name);
     res.status(500).json({ message: 'Server error during registration' });
   }
 };
@@ -141,12 +143,13 @@ export const register = async (req, res) => {
 export const login = async (req, res) => {
   try {
     // Extract credentials from request
-    const { email, password } = req.body;
+    const { email: input, password } = req.body ?? {};
+    const email = typeof input === 'string' ? input.trim().toLowerCase() : '';
 
     /**
      * INPUT VALIDATION
      */
-    if (!email || !password) {
+    if (!/^[^\s@]+@[^\s@]+$/.test(email) || email.length > 254 || typeof password !== 'string' || !password || Buffer.byteLength(password) > 72) {
       return res.status(400).json({ message: 'Email and password are required' });
     }
 
@@ -205,7 +208,7 @@ export const login = async (req, res) => {
       }
     });
   } catch (error) {
-    console.error('Login error:', error);
+    console.error('Login error:', error.name);
     res.status(500).json({ message: 'Server error during login' });
   }
 };

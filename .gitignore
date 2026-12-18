@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+
+.apex-demo/
+
+qa/selenium/target/
+qa/cypress/node_modules/
+qa/results/

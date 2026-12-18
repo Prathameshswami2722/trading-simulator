@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
+import test from 'node:test';
+import express from 'express';
+import mongoose from 'mongoose';
+import User from '../src/models/User.js';
+import Order from '../src/models/Order.js';
+import Trade from '../src/models/Trade.js';
+import LedgerEntry from '../src/models/LedgerEntry.js';
+import JournalEvent from '../src/models/JournalEvent.js';
+import authRoutes from '../src/routes/auth.js';
+import tradingRoutes from '../src/routes/trading.js';
+import { authMiddleware } from '../src/middleware/auth.js';
+import { createOrderHandler } from '../src/controllers/getwallet-order.js';
+
+const uri = process.env.TEST_MONGODB_URI;
+
+test('paper fills are atomic, idempotent, authoritative and isolated', { skip: !uri }, async t => {
+  process.env.JWT_SECRET = 'integration-only-secret';
+  await mongoose.connect(uri, { dbName: 'paper_test_' + randomUUID().replaceAll('-', ''), serverSelectionTimeoutMS: 8000 });
+  t.after(async () => {
+    await mongoose.connection.dropDatabase();
+    await mongoose.disconnect();
+  });
+  await Promise.all([User.init(), Order.init(), Trade.init(), LedgerEntry.init(), JournalEvent.init()]);
+  let current = { symbol: 'BTCUSDT', status: 'LIVE', ask: '6000.00000000', bid: '5999.00000000' };
+  const app = express();
+  app.use(express.json());
+  app.use('/auth', authRoutes);
+  app.post('/orders', authMiddleware, createOrderHandler(() => ({ quotes: [current] })));
+  app.use(tradingRoutes);
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  async function request(path, payload, token, key) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = 'Bearer ' + token;
+    if (key) headers['Idempotency-Key'] = key;
+    const response = await fetch(origin + path, { method: payload ? 'POST' : 'GET', headers, body: payload && JSON.stringify(payload) });
+    return { status: response.status, body: await response.json() };
+  }
+
+  const register = email => request('/auth/register', { email, password: 'paper-test-pass' });
+  const [alice, bob] = await Promise.all([register('alice@example.test'), register('bob@example.test')]);
+  assert.equal(alice.status, 201);
+  assert.equal(bob.status, 201);
+  const token = alice.body.token;
+  assert.equal((await request('/auth/session')).status, 401);
+  assert.equal((await request('/auth/session', undefined, token + 'invalid')).status, 401);
+  assert.equal((await request('/auth/session', undefined, token)).body.user.email, 'alice@example.test');
+  assert.equal((await request('/ledger/reconciliation', undefined, token)).body.journalStatus, 'AWAITING_FIRST_FILL');
+  const payload = { type: 'BUY', pair: 'BTC/USDT', amount: '1', price: '1' };
+  assert.equal((await request('/orders', payload)).status, 401);
+  assert.equal((await request('/orders', { ...payload, pair: 'OTHER/USDT' }, token)).status, 400);
+  const attempts = await Promise.all(['request-1', 'request-1', 'request-2'].map(key => request('/orders', payload, token, key)));
+  const created = attempts.find(item => item.status === 201);
+  assert.equal(attempts.filter(item => item.status === 201).length, 1);
+  assert.ok(attempts.some(item => item.status === 422));
+  assert.equal(created.body.order.price, 6000);
+  assert.equal(created.body.wallet.usdtBalance, 4000);
+  assert.equal(created.body.wallet.btcBalance, 1);
+  const successfulKey = created.body.order.idempotencyKey;
+  current = { ...current, status: 'STALE' };
+  const duplicate = await request('/orders', payload, token, successfulKey);
+  assert.equal(duplicate.status, 200);
+  assert.equal(duplicate.body.order._id, created.body.order._id);
+  assert.equal((await request('/orders', { ...payload, amount: '0.5' }, token, successfulKey)).status, 409);
+  assert.equal((await request('/orders', payload, token, 'request-3')).status, 503);
+  assert.equal((await request('/orders', undefined, bob.body.token)).body.length, 0);
+  assert.equal((await request('/trades', undefined, bob.body.token)).body.length, 0);
+  assert.equal(await Order.countDocuments(), 1);
+  assert.equal(await Trade.countDocuments(), 1);
+  const ledger = await LedgerEntry.findOne();
+  assert.equal(await LedgerEntry.countDocuments(), 1);
+  assert.equal(ledger.cashDelta.toString(), '-6000.00000000');
+  assert.equal(ledger.cashAfter.toString(), '4000.00000000');
+  assert.equal(ledger.assetDelta.toString(), '1.00000000');
+  assert.equal(await JournalEvent.countDocuments(), 2);
+  const report = await request('/ledger/reconciliation', undefined, token);
+  assert.equal(report.body.journalStatus, 'RECONCILED');
+  assert.deepEqual(report.body.assets.map(item => item.journal), ['4000.00000000', '1.00000000', '0.00000000']);
+  assert.equal((await request('/ledger/reconciliation', undefined, bob.body.token)).body.journalStatus, 'AWAITING_FIRST_FILL');
+});

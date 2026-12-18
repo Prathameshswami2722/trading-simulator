@@ -1,151 +1,129 @@
-/**
- * MARKETSIMULATOR.JS - Real-Time Price Integration
- * 
- * This file is responsible for:
- * 1. Connecting to Binance's WebSocket API (live cryptocurrency exchange)
- * 2. Receiving real-time BTC and ETH price updates
- * 3. Broadcasting prices to all connected users via Socket.IO
- * 4. Handling connection errors and auto-reconnecting
- * 
- * Why WebSocket? Unlike HTTP which is request-response, WebSocket allows
- * the server (Binance) to "push" data to us whenever price changes.
- * This is much more efficient than asking "what's the price?" every second.
- */
+import WebSocket from 'ws';
+import { publicMarket } from '../market/binance-public.js';
 
-import WebSocket from 'ws'; // WebSocket client library for connecting to Binance
+export const instruments = [
+  { symbol: 'BTCUSDT', pair: 'BTC/USDT', name: 'Bitcoin', balance: 'btcBalance' },
+  { symbol: 'ETHUSDT', pair: 'ETH/USDT', name: 'Ethereum', balance: 'ethBalance' },
+];
+export const intervals = ['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w', '1M'];
+const quotes = new Map();
+let connected = false;
+const freshnessMs = 15_000;
+export const feedMetrics = { messages: 0, duplicateQuotes: 0, lastLagMs: null };
+const provider = 'Binance Spot';
 
-/**
- * In-memory storage for latest prices
- * These default values are overwritten once Binance connection establishes
- */
-const marketPrices = {
-  BTCUSDT: 42000, // Default BTC price (will be replaced with real price)
-  ETHUSDT: 2500   // Default ETH price (will be replaced with real price)
-};
+export function normalizeQuote(tick, now = Date.now()) {
+  if (!instruments.some(({ symbol }) => symbol === tick?.s)) return null;
+  if (!Number.isSafeInteger(tick.E) || tick.E < now - freshnessMs || tick.E > now + 2000) return null;
+  if (![tick.c, tick.b, tick.a].every(value => typeof value === 'string' && /^\d+(\.\d+)?$/.test(value) && Number(value) > 0 && Number.isFinite(Number(value)))) return null;
+  if (Number(tick.b) > Number(tick.a) || !Number.isFinite(Number(tick.P))) return null;
+  return {
+    symbol: tick.s, price: Number(tick.c), bid: tick.b, ask: tick.a,
+    change: Number(tick.P), timestamp: new Date(tick.E).toISOString(), eventTime: tick.E, provider,
+  };
+}
 
-/**
- * INITIALIZE MARKET SIMULATOR
- * Sets up WebSocket connections to Binance and broadcasts prices
- * 
- * @param {SocketIO.Server} io - Socket.IO instance from server.js
- *                                Used to broadcast prices to all connected clients
- */
-export const initializeMarketSimulator = (io) => {
-  console.log('🔗 Connecting to Binance WebSocket for real-time prices...');
+export function marketSnapshot(now = Date.now()) {
+  return {
+    connected, provider, instruments,
+    quotes: instruments.map(({ symbol }) => {
+      const quote = quotes.get(symbol);
+      const status = !quote ? 'UNAVAILABLE' : connected && now - quote.eventTime <= freshnessMs ? 'LIVE' : 'STALE';
+      return { symbol, ...quote, status };
+    }),
+  };
+}
 
-  /**
-   * CREATE WEBSOCKET CONNECTIONS
-   * Binance provides free public WebSocket streams for ticker data
-   * Format: wss://stream.binance.com:9443/ws/{symbol}@ticker
-   * Ticker = 24-hour rolling window statistics for a trading pair
-   */
-  const btcStream = new WebSocket('wss://stream.binance.com:9443/ws/btcusdt@ticker');
-  const ethStream = new WebSocket('wss://stream.binance.com:9443/ws/ethusdt@ticker');
+export function initializeMarketSimulator(io) {
+  let socket;
+  let retry;
+  let stopped = false;
+  let attempts = 0;
+  let lastActivity = 0;
+  const pending = new Map();
+  const streams = instruments.flatMap(({ symbol }) => [
+    symbol.toLowerCase() + '@ticker',
+    ...intervals.map(interval => symbol.toLowerCase() + '@kline_' + interval),
+  ]).join('/');
 
-  /**
-   * BTC PRICE UPDATES
-   * This event fires whenever Binance sends new BTC price data
-   * Typically updates multiple times per second when market is active
-   */
-  btcStream.on('message', (data) => {
-    try {
-      // Parse JSON data from Binance
-      const ticker = JSON.parse(data);
-      
-      // Extract current price (ticker.c = "close" or current price)
-      const price = parseFloat(ticker.c);
-      
-      // Extract 24-hour price change percentage (ticker.P = percentage change)
-      const priceChange = parseFloat(ticker.P);
+  function connect() {
+    const endpoint = process.env.BINANCE_TICKER_URL || 'wss://data-stream.binance.vision/stream';
+    socket = new WebSocket(endpoint + '?streams=' + streams, {
+      handshakeTimeout: 8000, maxPayload: 64 * 1024,
+    });
+    socket.on('open', () => {
+      connected = true;
+      quotes.clear();
+      io.emit('market:connection', { connected });
+      lastActivity = Date.now();
+    });
+    socket.on('ping', () => { lastActivity = Date.now(); });
+    socket.on('message', payload => {
+      let tick;
+      try { tick = JSON.parse(payload).data; } catch { return; }
+      lastActivity = Date.now();
+      feedMetrics.messages++;
+      if (tick?.e === 'kline' && instruments.some(item => item.symbol === tick.s) && intervals.includes(tick.k?.i)) {
+        const k = tick.k;
+        const candle = toCandle([k.t, k.o, k.h, k.l, k.c, k.v]);
+        if (candle && Number.isSafeInteger(tick.E)) {
+          io.to(tick.s + ':' + k.i).volatile.emit('market.candle', { ...candle, symbol: tick.s, interval: k.i, eventTime: tick.E, closed: k.x === true });
+        }
+        return;
+      }
+      const quote = normalizeQuote(tick);
+      if (!quote) return;
+      if (quotes.get(quote.symbol)?.eventTime >= quote.eventTime) {
+        feedMetrics.duplicateQuotes++;
+        return;
+      }
+      feedMetrics.lastLagMs = Math.max(0, Date.now() - quote.eventTime);
+      attempts = 0;
+      quotes.set(quote.symbol, quote);
+      pending.set(quote.symbol, quote);
+    });
+    socket.on('error', () => socket.terminate());
+    socket.on('close', () => {
+      connected = false;
+      pending.clear();
+      io.emit('market:connection', { connected });
+      if (!stopped) {
+        const delay = Math.min(30_000, 1000 * 2 ** Math.min(attempts++, 5));
+        retry = setTimeout(connect, delay + Math.random() * 500);
+      }
+    });
+  }
 
-      // Update our in-memory price storage
-      marketPrices.BTCUSDT = price;
+  connect();
+  const publish = setInterval(() => {
+    if (connected && Date.now() - lastActivity > 45_000) socket.terminate();
+    for (const quote of pending.values()) io.volatile.emit('market:update', { ...quote, status: 'LIVE' });
+    pending.clear();
+  }, 250);
+  return () => {
+    stopped = true;
+    connected = false;
+    clearTimeout(retry);
+    clearInterval(publish);
+    socket.terminate();
+  };
+}
 
-      /**
-       * BROADCAST TO ALL CLIENTS
-       */
-      io.emit('market:update', {      //sends data to all connected react apps
-        symbol: 'BTCUSDT',            // Trading pair identifier
-        price: price,                  // Current price (e.g., 86123.45)
-        change: priceChange,           // 24h change % (e.g., +1.05 or -2.30)
-        timestamp: new Date().toISOString() // When this price was received
-      });
+function toCandle(row) {
+  if (!Array.isArray(row)) return null;
+  const [milliseconds, open, high, low, close, volume] = row.slice(0, 6).map(Number);
+  if (!Number.isSafeInteger(milliseconds) || milliseconds <= 0 || ![open, high, low, close].every(x => Number.isFinite(x) && x > 0) ||
+    !Number.isFinite(volume) || volume < 0 || low > Math.min(open, close) || high < Math.max(open, close)) return null;
+  return { time: milliseconds / 1000, open, high, low, close, volume };
+}
 
-      // Log price to console for monitoring
-      console.log(`📈 BTC: $${price.toFixed(2)} (${priceChange > 0 ? '+' : ''}${priceChange.toFixed(2)}%)`);
-    } catch (error) {
-      // If JSON parsing fails or data is malformed, log error
-      console.error('Error parsing BTC data:', error);
-    }
-  });
-
-  /**
-   * ETH PRICE UPDATES
-   * Same logic as BTC, but for Ethereum
-   */
-  ethStream.on('message', (data) => {
-    try {
-      const ticker = JSON.parse(data);
-      const price = parseFloat(ticker.c);
-      const priceChange = parseFloat(ticker.P);
-
-      marketPrices.ETHUSDT = price;
-
-      // Broadcast ETH price to all connected clients
-      io.emit('market:update', {
-        symbol: 'ETHUSDT',
-        price: price,
-        change: priceChange,
-        timestamp: new Date().toISOString()
-      });
-
-      console.log(`📈 ETH: $${price.toFixed(2)} (${priceChange > 0 ? '+' : ''}${priceChange.toFixed(2)}%)`);
-    } catch (error) {
-      console.error('Error parsing ETH data:', error);
-    }
-  });
-
-  /**
-   * ERROR HANDLING
-   * WebSocket connections can fail due to network issues
-   */
-  btcStream.on('error', (error) => {
-    console.error('❌ BTC WebSocket error:', error.message);
-  });
-
-  ethStream.on('error', (error) => {
-    console.error('❌ ETH WebSocket error:', error.message);
-  });
-
-  /**
-   * AUTO-RECONNECT ON DISCONNECT
-   * If Binance closes the connection, automatically reconnect after 5 seconds
-   * This ensures continuous price updates even if network temporarily fails
-   */
-  btcStream.on('close', () => {
-    console.log('⚠️ BTC stream closed, reconnecting in 5 seconds...');
-    setTimeout(() => initializeMarketSimulator(io), 5000);
-  });
-
-  ethStream.on('close', () => {
-    console.log('⚠️ ETH stream closed, reconnecting in 5 seconds...');
-  });
-
-  /**
-   * CONNECTION SUCCESS LOGS
-   * Fires when WebSocket connection successfully opens
-   */
-  btcStream.on('open', () => console.log('✅ BTC stream connected'));
-  ethStream.on('open', () => console.log('✅ ETH stream connected'));
-};
-
-/**
- * GET CURRENT PRICES
- * Returns the latest prices from memory
- * Used by API endpoints if needed
- * 
- * @returns {Object} Current BTC and ETH prices
- */
-export const getMarketPrices = () => {
-  return { ...marketPrices }; // Return copy to prevent external modification
-};
+export async function getCandles(symbol, interval, { endTime, count = 200 } = {}) {
+  const params = { symbol, interval, limit: String(count) };
+  if (endTime != null) params.endTime = String(endTime);
+  const rows = await publicMarket('klines', params, 10_000);
+  const candles = rows.map(row => {
+    const candle = toCandle(row);
+    return candle && { ...candle, closed: Number(row[6]) < Date.now() };
+  }).filter(Boolean);
+  return { provider, status: 'HISTORICAL', candles };
+}

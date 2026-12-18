@@ -97,4 +97,8 @@ const tradeSchema = new mongoose.Schema({
  * Creates "trades" collection in MongoDB
  * Used for querying trade history: Trade.find(), Trade.create()
  */
+tradeSchema.add({ orderId: mongoose.Schema.Types.ObjectId, quantityExact: String, priceExact: String });
+
+tradeSchema.index({ userId: 1, time: -1, _id: -1 });
+
 export default mongoose.model('Trade', tradeSchema);

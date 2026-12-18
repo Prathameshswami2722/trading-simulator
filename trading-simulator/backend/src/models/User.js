@@ -92,4 +92,12 @@ const userSchema = new mongoose.Schema({
  * 
  * Collection name in MongoDB = "users" (automatically pluralized and lowercased)
  */
+userSchema.add({
+  settlement: {
+    usdtBalance: mongoose.Schema.Types.Decimal128,
+    btcBalance: mongoose.Schema.Types.Decimal128,
+    ethBalance: mongoose.Schema.Types.Decimal128,
+  },
+});
+
 export default mongoose.model('User', userSchema);

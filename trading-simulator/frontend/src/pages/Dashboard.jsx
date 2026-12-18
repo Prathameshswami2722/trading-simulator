@@ -16,7 +16,6 @@ function Dashboard({
   ethPrice, 
   selectedPair, 
   orders, 
-  trades,
   notification,
   onSubmitOrder, 
   onClearOrders,

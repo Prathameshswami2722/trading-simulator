@@ -4,7 +4,7 @@ import { useState } from 'react';
  * OrderForm Component
  * Form for submitting orders to backend API
  */
-function OrderForm({ onSubmitOrder, currentPrice, selectedPair, usdtBalance, btcBalance, ethBalance }) {
+function OrderForm({ onSubmitOrder, selectedPair, usdtBalance, btcBalance, ethBalance }) {
   const [amount, setAmount] = useState('');
   const [price, setPrice] = useState('');
   const [orderType, setOrderType] = useState('BUY');

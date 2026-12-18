@@ -1,0 +1,38 @@
+name: Verify
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify frontend
+        working-directory: trading-simulator/frontend
+        run: |
+          npm ci
+          npm run lint
+          node --test src/quant/backtest.test.js
+          npm run build
+      - name: Start isolated replica set
+        run: |
+          docker run -d --name paper-mongo -p 127.0.0.1:27017:27017 mongo:8.0 --replSet test --bind_ip_all
+          for attempt in $(seq 1 30); do
+            if docker exec paper-mongo mongosh --quiet --eval 'db.adminCommand({ping:1})'; then
+              docker exec paper-mongo mongosh --quiet --eval 'rs.initiate({_id:"test",members:[{_id:0,host:"localhost:27017"}]})'
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Verify backend
+        working-directory: trading-simulator/backend
+        env:
+          TEST_MONGODB_URI: mongodb://127.0.0.1:27017/?replicaSet=test
+        run: |
+          npm ci
+          find src -name '*.js' -exec node --check {} \;
+          npm test

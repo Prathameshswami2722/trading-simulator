@@ -99,4 +99,11 @@ const orderSchema = new mongoose.Schema({
  * Creates "orders" collection in MongoDB
  * Provides methods like: Order.create(), Order.find(), Order.findById()
  */
+orderSchema.index({ userId: 1, createdAt: -1, _id: -1 });
+orderSchema.add({ idempotencyKey: String, quantityExact: String, priceExact: String });
+orderSchema.index({ userId: 1, idempotencyKey: 1 }, {
+  unique: true,
+  partialFilterExpression: { idempotencyKey: { $type: 'string' } },
+});
+
 export default mongoose.model('Order', orderSchema);

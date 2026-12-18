@@ -1,0 +1,15 @@
+services:
+  frontend:
+    build:
+      args:
+        VITE_BACKEND_URL: http://127.0.0.1:5000
+  api:
+    environment:
+      BINANCE_TICKER_URL: ws://quote-fixture:8080/stream
+    depends_on:
+      quote-fixture:
+        condition: service_started
+  quote-fixture:
+    build:
+      context: .
+      dockerfile: qa/fixture/Dockerfile
